@@ -8,6 +8,7 @@ from paper.issue import initialize_papers
 from paper.progress import initialize_progress
 from press.receipts import initialize_receipts
 from press.submissions import initialize_print_requests
+from press.duos import initialize_duos
 from proof.issue import initialize_proofs
 from sample.seal import initialize_samples
 from screen.mount import initialize_mounts
@@ -43,6 +44,7 @@ def initialize_workbench(workbench):
         initialize_proofs(db)
         initialize_papers(db)
         initialize_print_requests(db)
+        initialize_duos(db)
         initialize_receipts(db)
         initialize_progress(db)
         initialize_samples(db)

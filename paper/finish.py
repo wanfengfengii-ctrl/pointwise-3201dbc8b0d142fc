@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from paper.binding import read_bound_proof
 from paper.progress import get_progress, mark_finished
+from press.duos import held_duo_for_paper
 from press.receipts import read_receipt
 from sample.coverage_check import check_sample_coverage
 from sample.provenance import collect_provenance
@@ -48,6 +49,9 @@ def finish_paper(db, paper_id, request_id):
             return get_finish_result(db, request_id)
 
     progress = get_progress(db, paper_id)
+    # A paper held by an unreconciled duo cannot be sealed before that result.
+    if held_duo_for_paper(db, paper_id) is not None and progress.paper.status != 'finished':
+        raise Conflict('该纸在双纸单待核，不能完印')
     if previous is None:
         db.execute('INSERT INTO finish_requests (request_id, paper_id) VALUES (?, ?)',
                    (request_id, paper_id))

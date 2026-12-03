@@ -10,17 +10,21 @@ from uuid import uuid4
 from paper.binding import read_bound_proof
 from paper.finish import finish_paper, get_finish_result
 from paper.issue import get_paper, issue_paper
+from press.duos import get_duo, issue_duo, reconcile_duo
+from press.duopage import duo_collection_page, duo_page, rig_job_page, rig_page
 from press.forms import action_form, html_page, print_page, render_print_result, result_page
+from press.rig import RigReplyLost
+from press.rigwork import open_rig_site
 from press.submissions import PrintResult, check_print_replay, get_print_request, print_layer
 from press.workbench import open_workbench
 from proof.issue import get_proof, make_proof
 from proof.registration import PaperSize, Registration
-from sample.read import read_sample, sample_for_paper
+from sample.read import read_sample, sample_for_paper, sample_payload
 from screen.mount import get_current_mount, get_mount, register_initial_mount
 from screen.reports import record_paper_report
 from screen.return_mount import mount_screen
 from screen.wash import read_wash_result, wash_screen
-from workshop_errors import NotFound, WorkshopError, require_text
+from workshop_errors import Conflict, NotFound, WorkshopError, require_text
 
 
 MOUNT_LABELS = {'mounted': '可用', 'granted': '获准清洗', 'washed': '已洗待重装'}
@@ -63,7 +67,10 @@ def _workshop_home(mount):
 <label>原纸号 <input name="paper_id" type="number" min="1" required></label>
 <button>打开原纸</button></form>
 <form method="get" action="/lookup"><label>清洗请求号 <input name="wash_id" required></label>
-<button>查询清洗</button></form></section>'''
+<button>查询清洗</button></form>
+<form method="get" action="/lookup"><label>双纸单号 <input name="duo_id" type="number" min="1" required></label>
+<button>查询双纸单</button></form></section>'''
+    body += _link('/duos', '双纸领单与查阅')
     if mount.status == 'mounted':
         body += f'''<section><h2>签发校样</h2><form method="post" action="/proofs">
 <input type="hidden" name="mount_id" value="{mid}">
@@ -107,6 +114,58 @@ class WorkshopHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _post_rig(self):
+        path = urlsplit(self.path).path.rstrip('/')
+        routes = {
+            '/rig/jobs': (self._rig_load, ('ticket',)),
+            '/rig/actions': (self._rig_action, ('duo_id', 'request_id', 'action')),
+        }
+        entry = routes.get(path)
+        if entry is None:
+            self.close_connection = True
+            raise NotFound('没有该台架办理入口')
+        operation, fields = entry
+        values = self._form()
+        if values.keys() != set(fields):
+            raise WorkshopError('表单字段缺失或多余')
+        return operation(**values)
+
+    def _rig_get(self, parts, query):
+        if not parts:
+            fields = self._fields(query) if query else {}
+            if fields.keys() == {'duo_id'}:
+                return self._rig_job_page(_number(fields['duo_id']))
+            if fields:
+                raise WorkshopError('请输入要查阅的双纸单号')
+            return 200, rig_page(self.workbench.rig.list_jobs())
+        if len(parts) == 2 and parts[0] == 'jobs':
+            return self._rig_job_page(_number(parts[1]))
+        raise NotFound('没有该台架网页')
+
+    def _rig_load(self, ticket):
+        job = self.workbench.rig.load(ticket)
+        payload = {'status': job.status, 'duo_id': job.duo_id,
+                   'job': {'duo_id': job.duo_id, 'proof_id': job.proof_id,
+                           'mount_id': job.mount_id, 'left_paper_id': job.left_paper_id,
+                           'right_paper_id': job.right_paper_id, 'status': job.status}}
+        return 200, result_page('领入台架', payload, _link(f'/rig/jobs/{job.duo_id}', '查看工单'))
+
+    def _rig_job_page(self, duo_id):
+        job = self.workbench.rig.get_job(duo_id)
+        status = {'ready': 200, 'pending': 202, 'pulled': 200, 'removed': 200}[job.status]
+        return status, rig_job_page(job)
+
+    def _rig_action(self, duo_id, request_id, action):
+        require_text(request_id, '台架请求号')
+        self._checkpoint('before_rig_action', request_id)
+        job = self.workbench.rig.act(_number(duo_id), request_id, action)
+        self._checkpoint('after_rig_action', request_id)
+        payload = {'status': job.status, 'outcome': job.status,
+                   'duo_id': job.duo_id, 'stroke_id': job.stroke_id,
+                   'handoff': job.handoff}
+        status = 202 if job.status == 'pending' else 200
+        return status, result_page('台架已办理', payload, _link(f'/rig/jobs/{job.duo_id}', '查看工单'))
+
     def _dispatch(self, route):
         try:
             status, content = route()
@@ -114,6 +173,12 @@ class WorkshopHandler(BaseHTTPRequestHandler):
             status = error.status
             content = result_page(str(error), {'status': error.code, 'message': str(error)})
         except _DropReply:
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
+        except RigReplyLost:
+            # The device committed or refused; the caller re-sends the same
+            # request id and the ledger reconciles the actual device state.
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
             return
@@ -161,6 +226,12 @@ class WorkshopHandler(BaseHTTPRequestHandler):
     def _get(self):
         url = urlsplit(self.path)
         parts = tuple(unquote(part) for part in url.path.split('/') if part)
+        if hasattr(self.workbench, 'rig'):
+            if not parts:
+                return 200, rig_page(self.workbench.rig.list_jobs())
+            if parts[0] == 'rig':
+                return self._rig_get(parts[1:], url.query)
+            raise NotFound('台架站点不办理工作台网页')
         if not parts:
             with self.workbench.screen() as db:
                 return 200, _workshop_home(get_current_mount(db))
@@ -170,22 +241,33 @@ class WorkshopHandler(BaseHTTPRequestHandler):
                 return self._paper_page(_number(fields['paper_id']))
             if fields.keys() == {'wash_id'}:
                 return self._wash_page(fields['wash_id'])
+            if fields.keys() == {'duo_id'}:
+                return self._duo_page(_number(fields['duo_id']))
             raise WorkshopError('请输入要查阅的原号')
+        if parts == ('duos',):
+            with self.workbench.press() as db:
+                ids = [row[0] for row in db.execute('SELECT duo_id FROM duos ORDER BY duo_id DESC')]
+                duos = [get_duo(db, duo_id) for duo_id in ids]
+            return 200, duo_collection_page(duos)
         if len(parts) == 3 and parts[0] == 'papers' and parts[2] == 'sample':
             with self.workbench.press() as db:
                 sample = read_sample(db, sample_for_paper(db, _number(parts[1])))
-            return 200, result_page('固定样件', sample)
+                payload = sample_payload(db, sample)
+            return 200, result_page('固定样件', payload)
         if len(parts) != 2:
             raise NotFound('没有该网页')
         collection, reference = parts
         if collection == 'papers':
             return self._paper_page(_number(reference))
+        if collection == 'duos':
+            return self._duo_page(_number(reference))
         if collection == 'proofs':
             with self.workbench.press() as db:
                 return 200, self._proof_page(get_proof(db, _number(reference)))
         if collection == 'samples':
             with self.workbench.press() as db:
-                return 200, result_page('固定样件', read_sample(db, _number(reference)))
+                sample = read_sample(db, _number(reference))
+                return 200, result_page('固定样件', sample_payload(db, sample))
         if collection == 'mounts':
             with self.workbench.screen() as db:
                 mount = get_mount(db, _number(reference))
@@ -202,6 +284,10 @@ class WorkshopHandler(BaseHTTPRequestHandler):
         raise NotFound('没有该网页')
 
     def _post(self):
+        if hasattr(self.workbench, 'rig'):
+            if not urlsplit(self.path).path.startswith('/rig'):
+                raise NotFound('台架站点不办理工作台网页')
+            return self._post_rig()
         routes = {
             '/mounts': (self._register, ('mark',)),
             '/mounts/return': (self._remount, ('mount_id', 'mark')),
@@ -210,6 +296,8 @@ class WorkshopHandler(BaseHTTPRequestHandler):
             '/print': (self._print, ('paper_id', 'layer', 'request_id')),
             '/finish': (self._finish, ('paper_id', 'request_id')),
             '/wash': (self._wash, ('mount_id', 'request_id', 'action')),
+            '/duos': (self._issue_duo, ('request_id', 'left_paper_id', 'right_paper_id')),
+            '/duos/reconcile': (self._reconcile_duo, ('duo_id', 'handoff')),
         }
         entry = routes.get(urlsplit(self.path).path)
         if entry is None:
@@ -270,7 +358,12 @@ class WorkshopHandler(BaseHTTPRequestHandler):
 
     def _print_lookup(self, request_id):
         with self.workbench.press() as db:
-            request = get_print_request(db, request_id)
+            try:
+                request = get_print_request(db, request_id)
+            except Conflict as error:
+                return 409, result_page(str(error), {'status': error.code,
+                                                     'message': str(error),
+                                                     'request_id': request_id})
             result = check_print_replay(db, request.paper_id, request.layer, request_id)
         if result is None:
             result = PrintResult(request_id, request.paper_id, request.layer, 'pending', None)
@@ -355,6 +448,43 @@ class WorkshopHandler(BaseHTTPRequestHandler):
         self._checkpoint('after_wash', request_id)
         return self._wash_response(result)
 
+    def _duo_page(self, duo_id):
+        with self.workbench.press(write=True) as db:
+            duo = get_duo(db, duo_id)
+            return 200, duo_page(db, duo)
+
+    def _issue_duo(self, request_id, left_paper_id, right_paper_id):
+        require_text(request_id, '双纸请求号')
+        self._checkpoint('before_duo', request_id)
+        with self.workbench.press(write=True) as db:
+            duo = issue_duo(db, request_id, _number(left_paper_id), _number(right_paper_id))
+        self._checkpoint('after_duo', request_id)
+        payload = {'status': duo.status,
+                   'duo': {'duo_id': duo.duo_id, 'proof_id': duo.proof_id, 'mount_id': duo.mount_id,
+                           'left_paper_id': duo.left_paper_id,
+                           'right_paper_id': duo.right_paper_id, 'status': duo.status},
+                   'duo_id': duo.duo_id,
+                   'left_paper_id': duo.left_paper_id, 'right_paper_id': duo.right_paper_id,
+                   'ticket': duo.ticket()}
+        actions = _link(f'/duos/{duo.duo_id}', '打开双纸单')
+        return 200, result_page('双纸单已领', payload, actions)
+
+    def _reconcile_duo(self, duo_id, handoff):
+        self._checkpoint('before_reconcile', handoff)
+        with self.workbench.press(write=True) as db:
+            duo = reconcile_duo(db, _number(duo_id), handoff)
+        self._checkpoint('after_reconcile', handoff)
+        payload = {'status': duo.status, 'outcome': duo.status,
+                   'duo': {'duo_id': duo.duo_id, 'proof_id': duo.proof_id, 'mount_id': duo.mount_id,
+                           'left_paper_id': duo.left_paper_id,
+                           'right_paper_id': duo.right_paper_id, 'status': duo.status},
+                   'duo_id': duo.duo_id, 'stroke_id': duo.stroke_id}
+        actions = _link(f'/duos/{duo.duo_id}', '查看双纸单')
+        if duo.status == 'pulled':
+            for paper_id in (duo.left_paper_id, duo.right_paper_id):
+                actions += _link(f'/papers/{paper_id}', f'返回原纸 {paper_id} 完印')
+        return 200, result_page('双纸单已核回', payload, actions)
+
 
 class _DropReply(Exception):
     pass
@@ -375,8 +505,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='丝网课校样工作台')
     parser.add_argument('--directory', default='workshop-day')
     parser.add_argument('--port', type=int, default=8000)
+    parser.add_argument('--rig', action='store_true', help='以台架站点启动')
     args = parser.parse_args(argv)
-    with serve_workshop(open_workbench(args.directory), args.port) as server:
+    workbench = open_rig_site(args.directory) if args.rig else open_workbench(args.directory)
+    with serve_workshop(workbench, args.port) as server:
         print(f'http://127.0.0.1:{server.server_port}/', flush=True)
         try:
             server.serve_forever()

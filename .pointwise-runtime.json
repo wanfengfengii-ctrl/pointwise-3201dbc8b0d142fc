@@ -4,6 +4,6 @@
   "setup": [],
   "start": ["sh", "-c", "[ \"$1\" = 127.0.0.1 ] || exit 2; exec python3 -B -m press.web --port \"$2\"", "workshop", "${POINTWISE_HOST}", "${POINTWISE_PORT}"],
   "readiness_path": "/",
-  "verify": ["sh", "-c", "python3 -B check_project.py && python3 -B -m press.rig"],
-  "demo": ["python3", "-B", "-m", "tests.workshop_fixture"]
+  "verify": ["python3", "-B", "check_all.py"],
+  "demo": ["python3", "-B", "-m", "tests.day_fixture"]
 }

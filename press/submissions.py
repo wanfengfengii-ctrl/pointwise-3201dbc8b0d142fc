@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from paper.progress import get_progress
 from press.continue_print import continue_print
+from press.duos import blocked_print_request, face_layer_name, held_duo_for_paper
 from press.receipts import PrintReceipt, receipt_for_request
 from press.start import start_print
 from workshop_errors import Conflict, NotFound
@@ -41,15 +42,23 @@ def _request(row):
 
 
 def get_print_request(db, request_id):
+    if blocked_print_request(db, request_id) is not None:
+        raise Conflict('该面色表单已被同组实刮占用，不能以旧单落印')
     row = db.execute('SELECT * FROM print_requests WHERE request_id = ?', (request_id,)).fetchone()
     if row is None:
         raise NotFound('没有该实印请求，请从原纸页打开表单')
+    held = held_duo_for_paper(db, row['paper_id'])
+    if held is not None and row['layer'] == face_layer_name(db, held):
+        raise Conflict(f'该纸在双纸单 {held.duo_id} 待核，旧面色表单不能落印')
     return _request(row)
 
 
 def open_print_request(db, paper_id, layer):
     if get_progress(db, paper_id).next_layer != layer:
         raise Conflict('该层当前不可开表单')
+    held = held_duo_for_paper(db, paper_id)
+    if held is not None and layer == face_layer_name(db, held):
+        raise Conflict(f'该纸在双纸单 {held.duo_id} 待核，不能以旧单印面色')
     row = db.execute('SELECT * FROM print_requests WHERE paper_id = ? AND layer = ?',
                      (paper_id, layer)).fetchone()
     if row is not None:

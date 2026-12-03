@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from paper.binding import read_bound_proof
 from paper.progress import get_progress
+from press.duos import held_duo_for_paper
 from press.start import first_print_status
 from press.submissions import open_print_request
 from screen.mount import ScreenMount
@@ -78,14 +79,21 @@ def print_page(db, paper_id, mount: ScreenMount | None, sample_id=None):
         f'<p>校样 {proof.proof_id} · 装版 {proof.mount_id} · {escape(proof.mark)}</p>'
         f'<h2>{PRINT_LABELS[state]}</h2><ol>{"".join(layers)}</ol>'
     )
-    if state in {'ready', 'printing'}:
+    held = held_duo_for_paper(db, paper_id)
+    if held is not None:
+        body += (f'<p>该纸在双纸单 {held.duo_id} 待核，'
+                 f'槽位 {held.slot_for(paper_id)}，不能以旧单印面色、另组或完印。</p>')
+        body += f'<p><a href="/duos/{held.duo_id}">查看双纸单 {held.duo_id}</a></p>'
+    elif state in {'ready', 'printing'}:
         request = open_print_request(db, paper_id, progress.next_layer)
         body += action_form('/print', f'实印 {request.layer}', _print_fields(request))
-    if progress.paper.status == 'printing':
+    if held is None and progress.paper.status != 'finished':
         body += action_form('/finish', '完印核对', {'paper_id': paper_id, 'request_id': uuid4().hex})
     if sample_id is not None:
         body += f'<p><a href="/samples/{sample_id}">领取固定样件 {sample_id}</a></p>'
-    payload = {'status': state, 'progress': asdict(progress), 'proof': asdict(proof), 'sample_id': sample_id}
+    payload = {'status': state, 'progress': asdict(progress), 'proof': asdict(proof),
+               'sample_id': sample_id,
+               'held_duo': None if held is None else {'duo_id': held.duo_id, 'slot': held.slot_for(paper_id)}}
     return html_page(f'原纸 {paper_id}', body + details(payload))
 
 

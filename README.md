@@ -54,4 +54,6 @@ python3 -B -m tests.workshop_fixture
 
 Python 业务入口分别为 `proof.issue.make_proof`、`paper.issue.issue_paper`、`press.forms.print_page`、`press.submissions.print_layer`、`paper.finish.finish_paper`、`sample.read.read_sample`、`screen.wash.wash_screen` 和 `screen.return_mount.mount_screen`。`press.workbench.open_workbench` 提供两个本地事务入口。领域函数接收相应所有者的连接，写入方使用其写事务。`press.web` 负责跨台传递装版状态和现场回报。初次落印送达时，版务在可用任次下登记对应原纸的待核通知，印台随后提交实印，正常交付回执时回报码送达版务。先完成再收到迟到的起印回报时，原纸仍为完印。回执失答可按原号核回并补送回报。
 
+双纸同刮另见 `DOUBLE_PULL.md`。`press.duos` 负责双纸单、占用与记账，`press.courier` 签发和校验两端的单字段交接件，`press.rigwork` 保存台架工单并驱动 `press.rig.RawRig`，`press.duopage` 渲染两端的网页。工作台用 `--directory workshop-day`，台架用 `--rig --directory rig-day` 独立办理。
+
 工作目录保存独立的 `press.sqlite3` 和 `screen.sqlite3`。重复打开目录只建立缺少的结构，保留既有校样、用户填写的标记、纸次、样件及原执。样例经正常入口录入。物理实作以已提交的印台原执和纸次记录为准。

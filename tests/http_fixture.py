@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from press.web import serve_workshop
 from press.workbench import open_workbench
+from press.rigwork import open_rig_site
 
 
 class PageParser(HTMLParser):
@@ -152,3 +153,20 @@ def running_workshop(directory):
             thread.join(timeout=5)
             if thread.is_alive():
                 raise AssertionError('HTTP fixture did not shut down')
+
+
+@contextmanager
+def running_rig(directory, delivery=None):
+    rig_site = open_rig_site(directory, delivery=delivery)
+    gates = DeliveryGates()
+    with serve_workshop(rig_site, port=0, delivery=gates) as server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
+        thread.start()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                yield Client(server, rig_site, gates, executor)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            if thread.is_alive():
+                raise AssertionError('rig fixture did not shut down')
